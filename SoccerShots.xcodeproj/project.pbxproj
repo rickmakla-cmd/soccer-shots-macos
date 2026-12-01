@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A01000000000000000000001 /* AWSEvidenceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01000000000000000000003 /* AWSEvidenceClient.swift */; };
+		A01000000000000000000002 /* AWSServerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01000000000000000000004 /* AWSServerController.swift */; };
 		9A0011223344556677889901 /* LinuxQwenClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A0011223344556677889902 /* LinuxQwenClient.swift */; };
 		090026613F7E6F10D7FA113D /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8C01245233CF55D2DC6CED7 /* KeychainStore.swift */; };
 		092E6380AA78DEFD5F0B032F /* PhotoDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11C599697F995C08899DE94 /* PhotoDetailView.swift */; };
@@ -56,6 +58,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		A01000000000000000000003 /* AWSEvidenceClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AWSEvidenceClient.swift; sourceTree = "<group>"; };
+		A01000000000000000000004 /* AWSServerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AWSServerController.swift; sourceTree = "<group>"; };
 		9A0011223344556677889902 /* LinuxQwenClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinuxQwenClient.swift; sourceTree = "<group>"; };
 		132A4D58C21F770508043E86 /* GeminiDeepReviewClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeminiDeepReviewClient.swift; sourceTree = "<group>"; };
 		158957D3C8A4875C23C1448E /* ScoreRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScoreRecord.swift; sourceTree = "<group>"; };
@@ -153,6 +157,8 @@
 		C9F4EB04AEF396E5A33C5E7F /* SoccerShots */ = {
 			isa = PBXGroup;
 			children = (
+				A01000000000000000000003 /* AWSEvidenceClient.swift */,
+				A01000000000000000000004 /* AWSServerController.swift */,
 				9A0011223344556677889902 /* LinuxQwenClient.swift */,
 				19764D2DA141FF340D51BEAE /* AppModel.swift */,
 				C9EC7286D5D0DBA690CCD170 /* BenchmarkView.swift */,
@@ -287,6 +293,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A01000000000000000000001 /* AWSEvidenceClient.swift in Sources */,
+				A01000000000000000000002 /* AWSServerController.swift in Sources */,
 				9A0011223344556677889901 /* LinuxQwenClient.swift in Sources */,
 				2C89CE9DA8D6A187C4C806CB /* AppModel.swift in Sources */,
 				706AD7C7D31C05946381ADDB /* BenchmarkView.swift in Sources */,

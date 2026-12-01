@@ -5,6 +5,21 @@ import Testing
 
 @Suite("Validated SoccerShots rules")
 struct ScoringTests {
+    @Test func awsConnectionSettingsAreLoadedFromLocalPreferences() throws {
+        let suiteName = "SoccerShotsTests.aws-config.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(AWSServerConfiguration.load(from: defaults) == nil)
+        let configuration = AWSServerConfiguration(
+            instanceID: "i-test-instance",
+            region: "us-test-1",
+            profile: "test-profile"
+        )
+        configuration.save(to: defaults)
+        #expect(AWSServerConfiguration.load(from: defaults) == configuration)
+    }
+
     @Test func qwen9IsThePrimaryDefaultAndOnlyTheLegacyDefaultMigrates() {
         #expect(LocalEvidenceService.resolvedPrimaryModelID(savedModelID: nil) == LocalEvidenceService.defaultPrimaryModelID)
         #expect(LocalEvidenceService.resolvedPrimaryModelID(savedModelID: "") == LocalEvidenceService.defaultPrimaryModelID)

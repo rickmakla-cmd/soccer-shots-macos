@@ -10,6 +10,7 @@ struct RootView: View {
     @State private var isShowingBenchmark = false
     @State private var isConfirmingGeminiBatch = false
     @State private var isConfirmingScoreReset = false
+    @State private var isConfirmingAWSServerShutdown = false
 
     var body: some View {
         NavigationSplitView {
@@ -48,12 +49,48 @@ struct RootView: View {
                         Button("Cancel Folder Scan", role: .cancel) { model.cancelFolderLoading() }
                     }
                 }
+                Section("AWS Scoring Server") {
+                    if model.awsConfiguration == nil {
+                        Text("Set the EC2 instance ID, region, and local AWS CLI profile in Settings.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Configure AWS…", systemImage: "gearshape") { model.isShowingSettings = true }
+                    }
+                    HStack(alignment: .top, spacing: 6) {
+                        if isAWSOperationInProgress { ProgressView().controlSize(.small) }
+                        Label(model.awsServerState.label, systemImage: awsServerSymbol)
+                            .font(.caption)
+                            .lineLimit(2)
+                            .help("Starts the SoccerShots AWS GPU instance and opens its private SSM model tunnel.")
+                    }
+                    if model.awsServerState == .ready || model.awsServerState == .running || isAWSFailure {
+                        Button("Shut Down AWS Server…", systemImage: "stop.circle") {
+                            isConfirmingAWSServerShutdown = true
+                        }
+                        .disabled(model.isScoring || model.isBenchmarking || model.isGeminiBatchRunning)
+                    } else {
+                        Button(model.awsServerState == .stopped ? "Start AWS Server" : "Connect / Start AWS Server", systemImage: "power") {
+                            model.startAWSServer()
+                        }
+                        .disabled(model.awsConfiguration == nil || model.awsServerState == .starting || model.awsServerState == .waitingForSSM || model.awsServerState == .connecting || model.awsServerState == .waitingForModel || model.awsServerState == .stopping)
+                    }
+                    Button("Refresh AWS Status", systemImage: "arrow.clockwise") {
+                        model.refreshAWSServerStatus()
+                    }
+                    .disabled(model.awsServerState == .starting || model.awsServerState == .waitingForSSM || model.awsServerState == .connecting || model.awsServerState == .waitingForModel || model.awsServerState == .stopping)
+                    Text("Shutting down stops the entire AWS instance, including any AI Video Director service on it. Use it only when that server is idle.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("The host may auto-stop after 30 minutes without a registered server job. SoccerShots saves each photo locally, so restart the server and run scoring again to resume.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 if !model.discoveredPhotos.isEmpty {
                     Section("Run") {
                         Button("Score \(model.discoveredPhotos.count) Originals", systemImage: "sparkles") {
                             model.startScoring(modelContext: modelContext)
                         }
-                        .disabled(model.isScoring || model.isBenchmarking || model.isLoadingFolder || model.isRankingBurst)
+                        .disabled(model.isScoring || model.isBenchmarking || model.isLoadingFolder || model.isRankingBurst || model.awsServerState != .ready)
                         if model.isScoring {
                             VStack(alignment: .leading, spacing: 6) {
                                 ProgressView(
@@ -155,7 +192,7 @@ struct RootView: View {
                 }
                 Section("Configuration") {
                     Button("Settings…", systemImage: "gearshape") { model.isShowingSettings = true }
-                    LabeledContent("Primary", value: model.localModelDisplayName)
+                    LabeledContent("Primary", value: "AWS Qwen")
                     LabeledContent("Deep Review", value: model.isGeminiConfigured ? "Configured" : "Optional")
                 }
             }
@@ -166,9 +203,9 @@ struct RootView: View {
                     FolderLoadingView()
                 } else if model.selectedFolder == nil {
                     ContentUnavailableView(
-                        "Score Soccer Photos Locally",
+                        "Score Soccer Photos with AWS",
                         systemImage: "photo.on.rectangle.angled",
-                        description: Text("Choose a folder to find supported photos. Nothing is uploaded during scoring.")
+                        description: Text("Choose a folder to find supported photos. Scoring sends prepared images through a private AWS Systems Manager tunnel.")
                     )
                 } else if model.completedScores.isEmpty {
                     ReadyToScoreView()
@@ -181,6 +218,7 @@ struct RootView: View {
         .task {
             model.restoreSessionIfAvailable(modelContext: modelContext)
             model.resumeGeminiBatches(modelContext: modelContext)
+            if model.awsConfiguration != nil { model.refreshAWSServerStatus() }
         }
         .sheet(isPresented: $model.isShowingSettings) { SettingsView() }
         .sheet(isPresented: $isShowingBurstComparison) {
@@ -235,6 +273,16 @@ struct RootView: View {
         } message: {
             Text("This clears cached local scores, Gemini results, benchmarks, selections, manual decisions, and stored job references for this folder. Original photos and downloaded models are never deleted. Submitted cloud jobs cannot be cancelled by this reset.")
         }
+        .confirmationDialog(
+            "Shut down the AWS GPU server?",
+            isPresented: $isConfirmingAWSServerShutdown,
+            titleVisibility: .visible
+        ) {
+            Button("Shut Down AWS Instance", role: .destructive) { model.stopAWSServer() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This stops the whole EC2 instance and interrupts any AI Video Director workload running there. Completed photo scores remain saved on this Mac.")
+        }
     }
 
     private var statusBar: some View {
@@ -245,7 +293,7 @@ struct RootView: View {
             Text(statusMessage)
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
-            Text("\(model.localModelDisplayName) · evidence · offline primary").font(.caption).foregroundStyle(.tertiary)
+            Text("AWS Qwen · evidence scoring").font(.caption).foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .background(.bar)
@@ -259,6 +307,29 @@ struct RootView: View {
         if model.isGeminiBatchRunning { return model.geminiBatchProgress.message }
         if model.isRankingBurst { return model.burstRankingMessage }
         return model.progress.message
+    }
+
+    private var awsServerSymbol: String {
+        switch model.awsServerState {
+        case .ready: "checkmark.circle.fill"
+        case .stopped: "cloud.slash"
+        case .running: "cloud"
+        case .failed: "exclamationmark.triangle"
+        case .starting, .waitingForSSM, .connecting, .waitingForModel, .stopping: "cloud"
+        case .unknown: "questionmark.circle"
+        }
+    }
+
+    private var isAWSFailure: Bool {
+        if case .failed = model.awsServerState { return true }
+        return false
+    }
+
+    private var isAWSOperationInProgress: Bool {
+        switch model.awsServerState {
+        case .starting, .waitingForSSM, .connecting, .waitingForModel, .stopping: true
+        case .unknown, .stopped, .running, .ready, .failed: false
+        }
     }
 }
 
@@ -287,7 +358,7 @@ private struct ReadyToScoreView: View {
             Image(systemName: "photo.stack")
                 .font(.system(size: 50)).foregroundStyle(.secondary)
             Text("\(model.discoveredPhotos.count) photos ready").font(.title2.bold())
-            Text("RAW+JPEG pairs have been deduplicated. Scoring runs one photo at a time with local Gemma.")
+            Text("RAW+JPEG pairs have been deduplicated. AWS Qwen scores one photo at a time and saves each result on this Mac.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 520)
             if model.isScoring || model.isLoadingFolder { ProgressView().controlSize(.large) }
         }.padding(40)

@@ -6,6 +6,9 @@ struct SettingsView: View {
     @State private var localModelID = ""
     @State private var geminiModelID = ""
     @State private var apiKey = ""
+    @State private var awsInstanceID = ""
+    @State private var awsRegion = ""
+    @State private var awsCLIProfile = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -16,11 +19,27 @@ struct SettingsView: View {
             }.padding()
 
             Form {
-                Section("Local Qwen — primary evidence scoring") {
+                Section("AWS Qwen — primary scoring") {
+                    TextField("EC2 instance ID", text: $awsInstanceID)
+                    TextField("AWS region", text: $awsRegion)
+                    TextField("AWS CLI profile", text: $awsCLIProfile)
+                    Button("Save AWS connection settings") {
+                        model.saveAWSServerConfiguration(
+                            instanceID: awsInstanceID,
+                            region: awsRegion,
+                            profile: awsCLIProfile
+                        )
+                    }
+                    .disabled(awsInstanceID.isEmpty || awsRegion.isEmpty || awsCLIProfile.isEmpty)
+                    Text("These connection details stay in this Mac’s local app preferences and are not sent to Git. AWS credentials come from your local AWS CLI profile; the Qwen API token stays in Keychain.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+
+                Section("Local Qwen — A/B evidence benchmark") {
                     TextField("Hugging Face model ID", text: $localModelID)
                     LabeledContent("Model storage", value: ModelStorage.defaultDirectory.path)
                     LabeledContent("Disk used", value: diskUsage)
-                    Text("Qwen inspects visible evidence in each complete frame, then SoccerShots applies the local scoring rules. The model downloads on the first score and works offline afterward.")
+                    Text("This model is used for explicit local A/B comparisons. Primary scoring runs on AWS Qwen; SoccerShots applies the same evidence rubric and score rules to both models.")
                         .font(.callout).foregroundStyle(.secondary)
                     HStack {
                         Button("Apply model ID") { model.updateLocalModelID(localModelID) }
@@ -59,22 +78,25 @@ struct SettingsView: View {
                     if let status = model.geminiModelStatus {
                         Text(status).font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Deep Review uses Google’s current Interactions API with the preferred model. Batch Scoring sends only selected photos through Google’s discounted asynchronous Batch API and automatically chooses a compatible current model when the preferred model is unavailable. Neither result replaces Qwen’s local primary score.")
+                    Text("Deep Review uses Google’s current Interactions API with the preferred model. Batch Scoring sends only selected photos through Google’s discounted asynchronous Batch API and automatically chooses a compatible current model when the preferred model is unavailable. Neither result replaces AWS Qwen’s primary score.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
 
                 Section("About") {
                     LabeledContent("Scoring rubric", value: EvidencePrompt.version)
-                    LabeledContent("Primary engine", value: "\(model.localModelDisplayName) evidence via MLX Swift")
+                    LabeledContent("Primary engine", value: "AWS Qwen via private SSM tunnel")
                     LabeledContent("Minimum system", value: "macOS 15 · Apple silicon")
                 }
             }
             .formStyle(.grouped)
         }
-        .frame(width: 650, height: 600)
+        .frame(width: 650, height: 700)
         .onAppear {
             localModelID = model.localModelID
             geminiModelID = model.geminiModelID
+            awsInstanceID = model.awsConfiguration?.instanceID ?? ""
+            awsRegion = model.awsConfiguration?.region ?? ""
+            awsCLIProfile = model.awsConfiguration?.profile ?? ""
             model.refreshModelDiskUsage()
             if model.isGeminiConfigured { model.refreshGeminiModels() }
         }
