@@ -243,6 +243,7 @@ final class AppModel: ObservableObject {
         s3BatchTask?.cancel()
         s3BatchTask = nil
         isS3BatchRunning = false
+        awsServer.cancelBatchStart()
         s3BatchMessage = "Paused · batch checkpoint saved"
     }
 
@@ -259,6 +260,7 @@ final class AppModel: ObservableObject {
             defer { isS3BatchRunning = false; s3BatchTask = nil }
             let client = SoccerShotsS3BatchClient(profile: configuration.profile, region: configuration.region, storage: storage)
             var checkpoint = initialCheckpoint
+            var batchPhase = "resume_check"
             do {
                 let remoteStatus = try await client.fetchStatus(jobID: checkpoint.jobID)
                 if checkpoint.isAcknowledgedByServer || remoteStatus?.state == "acknowledged" {
@@ -274,6 +276,7 @@ final class AppModel: ObservableObject {
                     throw SoccerShotsBatchClientError.incomplete("some selected photos are no longer available")
                 }
                 if checkpoint.manifestData == nil {
+                    batchPhase = "uploading_inputs"
                     let preparer = ImagePreparer()
                     let manifest = try await client.submit(
                         jobID: checkpoint.jobID,
@@ -297,8 +300,20 @@ final class AppModel: ObservableObject {
                 }
                 try Task.checkCancellation()
                 s3BatchMessage = "Full batch uploaded · starting AWS processing host…"
-                awsServer.startForBatch()
-                let startDeadline = Date().addingTimeInterval(1_000)
+                batchPhase = "starting_instance"
+                awsServer.startForBatch { retry, message in
+                    self.s3BatchMessage = "AWS capacity unavailable · retry \(retry)/5 in 10 minutes"
+                    Task {
+                        try? await client.uploadDiagnostic(
+                            jobID: checkpoint.jobID,
+                            severity: "warning",
+                            phase: "starting_instance",
+                            retry: retry,
+                            message: message
+                        )
+                    }
+                }
+                let startDeadline = Date().addingTimeInterval(75 * 60)
                 while Date() < startDeadline {
                     try Task.checkCancellation()
                     if case .running = awsServerState { break }
@@ -309,6 +324,7 @@ final class AppModel: ObservableObject {
                     throw SoccerShotsError.message("AWS host did not reach Running state.")
                 }
 
+                batchPhase = "waiting_for_worker"
                 let deadline = Date().addingTimeInterval(24 * 60 * 60)
                 let workerDeadline = Date().addingTimeInterval(30 * 60)
                 var latestStatus: SoccerShotsBatchStatus?
@@ -317,7 +333,15 @@ final class AppModel: ObservableObject {
                     latestStatus = try await client.fetchStatus(jobID: checkpoint.jobID)
                     if let status = latestStatus {
                         s3BatchMessage = "\(status.state) · \(status.completed) of \(status.total) · \(status.message ?? "")"
-                        if status.state == "failed" { break }
+                        if status.state == "failed" {
+                            try? await client.uploadDiagnostic(
+                                jobID: checkpoint.jobID,
+                                severity: "error",
+                                phase: "worker",
+                                message: status.message ?? "Worker reported a failed batch."
+                            )
+                            break
+                        }
                         if status.state == "result_ready" { break }
                     } else if Date() >= workerDeadline {
                         throw SoccerShotsError.message("The AWS host is running, but the SoccerShots worker has not reported this job in 30 minutes. The batch checkpoint is saved; verify the worker service and resume after it is healthy.")
@@ -328,11 +352,23 @@ final class AppModel: ObservableObject {
                 guard let (resultManifest, itemResults) = try await client.fetchResults(jobID: checkpoint.jobID) else {
                     throw SoccerShotsError.message(latestStatus?.message ?? "AWS worker has not published results yet. Your batch is saved; use Resume AWS Batch to continue.")
                 }
+                if resultManifest.state == "failed" || !resultManifest.errors.isEmpty {
+                    try? await client.uploadDiagnostic(
+                        jobID: checkpoint.jobID,
+                        severity: "error",
+                        phase: "result_manifest",
+                        message: resultManifest.errors.joined(separator: "\n").isEmpty
+                            ? "Worker returned a failed result manifest."
+                            : resultManifest.errors.joined(separator: "\n")
+                    )
+                }
+                batchPhase = "saving_local_results"
                 let localResultErrors = try await applyS3BatchResults(
                     resultManifest, itemResults: itemResults, checkpoint: checkpoint,
                     photos: photos, modelContext: modelContext
                 )
                 // Only acknowledge/clean up after SwiftData save and its safety backup succeed.
+                batchPhase = "acknowledging_results"
                 try await client.requestAcknowledgment(jobID: checkpoint.jobID)
                 checkpoint = SoccerShotsBatchCheckpoint(
                     jobID: checkpoint.jobID, photoPaths: checkpoint.photoPaths,
@@ -341,6 +377,7 @@ final class AppModel: ObservableObject {
                 )
                 try s3BatchCheckpointStore.save(checkpoint)
                 s3BatchCheckpoint = checkpoint
+                batchPhase = "cleaning_s3_job"
                 try await client.deleteAcknowledgedJobObjects(jobID: checkpoint.jobID)
                 s3BatchCheckpointStore.clear()
                 s3BatchCheckpoint = nil
@@ -353,7 +390,19 @@ final class AppModel: ObservableObject {
                 s3BatchMessage = "Paused · batch checkpoint saved"
             } catch {
                 s3BatchMessage = "Needs attention · batch checkpoint saved"
-                presentedError = "The AWS batch did not finish. The job \(checkpoint.jobID) is saved and can be resumed.\n\n\(error.localizedDescription)"
+                let logMessage: String
+                do {
+                    try await client.uploadDiagnostic(
+                        jobID: checkpoint.jobID,
+                        severity: "error",
+                        phase: batchPhase,
+                        message: error.localizedDescription
+                    )
+                    logMessage = "A diagnostic was uploaded to this job's private S3 results prefix and will be retained by the bucket lifecycle policy."
+                } catch {
+                    logMessage = "The diagnostic could not be uploaded to S3: \(error.localizedDescription)"
+                }
+                presentedError = "The AWS batch did not finish. The job \(checkpoint.jobID) is saved and can be resumed.\n\n\(error.localizedDescription)\n\n\(logMessage)"
             }
         }
     }

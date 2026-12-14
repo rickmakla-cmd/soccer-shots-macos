@@ -111,6 +111,17 @@ struct SoccerShotsBatchItemResult: Codable, Sendable {
     let inferenceSeconds: Double
 }
 
+struct SoccerShotsBatchDiagnostic: Codable, Sendable {
+    let schemaVersion: Int
+    let application: String
+    let jobID: String
+    let timestamp: Date
+    let severity: String
+    let phase: String
+    let retry: Int?
+    let message: String
+}
+
 enum SoccerShotsBatchClientError: LocalizedError {
     case invalidJob
     case verification(String)
@@ -339,11 +350,48 @@ struct SoccerShotsS3BatchClient: Sendable {
         }
     }
 
+    func uploadDiagnostic(
+        jobID: String,
+        severity: String,
+        phase: String,
+        retry: Int? = nil,
+        message: String
+    ) async throws {
+        try validate(jobID)
+        let diagnostic = SoccerShotsBatchDiagnostic(
+            schemaVersion: SoccerShotsBatchManifest.currentSchema,
+            application: "soccershots",
+            jobID: jobID,
+            timestamp: Date(),
+            severity: severity,
+            phase: String(phase.prefix(80)),
+            retry: retry,
+            message: String(message.prefix(1_200))
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(diagnostic)
+        let localURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SoccerShots-diagnostic-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: localURL) }
+        try data.write(to: localURL, options: .atomic)
+        let objectKey = "\(storage.resultPrefix)/\(jobID)/client-diagnostics/\(UUID().uuidString.lowercased()).json"
+        _ = try await runAWS([
+            "s3", "cp", localURL.path, "s3://\(storage.bucket)/\(objectKey)",
+            "--profile", profile, "--region", region,
+            "--content-type", "application/json", "--only-show-errors"
+        ])
+    }
+
     func deleteAcknowledgedJobObjects(jobID: String) async throws {
         try validate(jobID)
         let resultURI = "s3://\(storage.bucket)/\(storage.resultPrefix)/\(jobID)/"
         _ = try await runAWS(["s3", "rm", "s3://\(storage.bucket)/\(storage.inputPrefix)/\(jobID)/", "--recursive", "--profile", profile, "--region", region, "--only-show-errors"])
-        _ = try await runAWS(["s3", "rm", resultURI, "--recursive", "--profile", profile, "--region", region, "--only-show-errors"])
+        _ = try await runAWS([
+            "s3", "rm", resultURI, "--recursive", "--exclude", "client-diagnostics/*",
+            "--profile", profile, "--region", region, "--only-show-errors"
+        ])
     }
 
     private func uploadVerified(_ file: URL, key: String, contentType: String, size: Int64, hash: String) async throws {

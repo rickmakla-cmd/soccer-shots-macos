@@ -25,6 +25,7 @@ struct AWSServerConfiguration: Equatable, Sendable {
 
 enum AWSServerState: Equatable {
     case unknown, stopped, running, starting, waitingForSSM, connecting, waitingForModel, ready, stopping
+    case retryingCapacity(attempt: Int, retries: Int)
     case failed(String)
 
     var label: String {
@@ -38,8 +39,14 @@ enum AWSServerState: Equatable {
         case .waitingForModel: "Waiting for Qwen model…"
         case .ready: "Ready · AWS Qwen"
         case .stopping: "Shutting down AWS instance…"
+        case .retryingCapacity(let attempt, let retries): "No AWS GPU capacity · retry \(attempt)/\(retries) in 10 minutes"
         case .failed(let message): "AWS error: \(message)"
         }
+    }
+
+    var isRetryingCapacity: Bool {
+        if case .retryingCapacity = self { return true }
+        return false
     }
 }
 
@@ -93,7 +100,7 @@ final class AWSServerController {
 
     /// Starts the SoccerShots batch worker's EC2 host without opening an SSM
     /// model tunnel. Batch inference remains entirely server-side.
-    func startForBatch() {
+    func startForBatch(onCapacityRetry: (@MainActor (Int, String) -> Void)? = nil) {
         guard operation == nil else { return }
         guard let configuration = AWSServerConfiguration.load() else {
             setState(.failed("Enter the AWS instance ID, region, and CLI profile in Settings first."))
@@ -110,11 +117,25 @@ final class AWSServerController {
                     if current == "stopping" {
                         try await waitForInstanceState("stopped", configuration: configuration, timeout: 600)
                     }
-                    setState(.starting)
-                    _ = try await Self.runAWS([
-                        "ec2", "start-instances", "--profile", configuration.profile, "--region", configuration.region,
-                        "--instance-ids", configuration.instanceID, "--output", "json"
-                    ])
+                    let maximumRetries = 5
+                    var retriesPerformed = 0
+                    while true {
+                        try Task.checkCancellation()
+                        setState(.starting)
+                        do {
+                            _ = try await Self.runAWS([
+                                "ec2", "start-instances", "--profile", configuration.profile, "--region", configuration.region,
+                                "--instance-ids", configuration.instanceID, "--output", "json"
+                            ])
+                            break
+                        } catch {
+                            guard Self.isCapacityError(error), retriesPerformed < maximumRetries else { throw error }
+                            retriesPerformed += 1
+                            setState(.retryingCapacity(attempt: retriesPerformed, retries: maximumRetries))
+                            onCapacityRetry?(retriesPerformed, error.localizedDescription)
+                            try await Task.sleep(for: .seconds(600))
+                        }
+                    }
                 }
                 try await waitForInstanceState("running", configuration: configuration, timeout: 900)
                 current = try await instanceState(configuration)
@@ -125,6 +146,11 @@ final class AWSServerController {
                 setState(.failed(error.localizedDescription))
             }
         }
+    }
+
+    func cancelBatchStart() {
+        guard state == .starting || state.isRetryingCapacity else { return }
+        operation?.cancel()
     }
 
     func stop() {
@@ -253,6 +279,14 @@ final class AWSServerController {
     private func setState(_ newState: AWSServerState) {
         state = newState
         onStateChange?(newState)
+    }
+
+    private nonisolated static func isCapacityError(_ error: Error) -> Bool {
+        let message = error.localizedDescription.lowercased()
+        return message.contains("insufficientinstancecapacity")
+            || message.contains("insufficient instance capacity")
+            || message.contains("insufficienthostcapacity")
+            || message.contains("insufficient host capacity")
     }
 
     nonisolated private static let awsExecutable = "/opt/homebrew/bin/aws"

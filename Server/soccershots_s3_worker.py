@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import threading
 import subprocess
 import tempfile
 import time
+import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -107,6 +109,22 @@ def write_status(job_id: str, state: str, complete: int, total: int, message: st
     value = {"schemaVersion": 1, "application": "soccershots", "jobID": job_id,
              "state": state, "completed": complete, "total": total, "message": message}
     s3_put(f"{RESULT_PREFIX}{job_id}/status.json", json_bytes(value))
+
+
+def write_diagnostic(job_id: str, phase: str, severity: str, attempt: int, message: str) -> None:
+    """Persist a bounded SoccerShots-only worker error under this job's S3 prefix."""
+    value = {
+        "schemaVersion": 1,
+        "application": "soccershots",
+        "jobID": job_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "severity": severity,
+        "phase": phase[:80],
+        "retry": attempt,
+        "message": message[:1200],
+    }
+    key = f"{RESULT_PREFIX}{job_id}/client-diagnostics/{uuid.uuid4().hex}.json"
+    s3_put(key, json_bytes(value))
 
 
 def activity(job_id: str, state: str, progress: bool = True) -> None:
@@ -376,6 +394,10 @@ def main() -> None:
                         description = f"Attempt {attempt}/3: {type(exc).__name__}: {exc}"
                         write_status(job_id, "running" if attempt < 3 else "failed", 0, 0, description)
                         activity(job_id, "running" if attempt < 3 else "failed")
+                        try:
+                            write_diagnostic(job_id, "worker", "error" if attempt >= 3 else "warning", attempt, description)
+                        except Exception as diagnostic_exc:
+                            print(f"SoccerShots diagnostic upload failed for {job_id}: {type(diagnostic_exc).__name__}: {diagnostic_exc}", flush=True)
                         if attempt >= 3:
                             failure = {
                                 "schemaVersion": 1, "application": "soccershots", "jobID": job_id,

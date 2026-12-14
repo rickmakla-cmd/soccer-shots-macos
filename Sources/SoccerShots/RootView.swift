@@ -72,12 +72,12 @@ struct RootView: View {
                         Button(model.awsServerState == .stopped ? "Start AWS Server" : "Connect / Start AWS Server", systemImage: "power") {
                             model.startAWSServer()
                         }
-                        .disabled(model.awsConfiguration == nil || model.awsServerState == .starting || model.awsServerState == .waitingForSSM || model.awsServerState == .connecting || model.awsServerState == .waitingForModel || model.awsServerState == .stopping)
+                        .disabled(model.awsConfiguration == nil || model.awsServerState == .starting || model.awsServerState.isRetryingCapacity || model.awsServerState == .waitingForSSM || model.awsServerState == .connecting || model.awsServerState == .waitingForModel || model.awsServerState == .stopping)
                     }
                     Button("Refresh AWS Status", systemImage: "arrow.clockwise") {
                         model.refreshAWSServerStatus()
                     }
-                    .disabled(model.awsServerState == .starting || model.awsServerState == .waitingForSSM || model.awsServerState == .connecting || model.awsServerState == .waitingForModel || model.awsServerState == .stopping)
+                    .disabled(model.awsServerState == .starting || model.awsServerState.isRetryingCapacity || model.awsServerState == .waitingForSSM || model.awsServerState == .connecting || model.awsServerState == .waitingForModel || model.awsServerState == .stopping)
                     Text("Shutting down stops the entire AWS instance, including any AI Video Director service on it. Use it only when that server is idle.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -346,7 +346,7 @@ struct RootView: View {
         case .stopped: "cloud.slash"
         case .running: "cloud"
         case .failed: "exclamationmark.triangle"
-        case .starting, .waitingForSSM, .connecting, .waitingForModel, .stopping: "cloud"
+        case .starting, .retryingCapacity, .waitingForSSM, .connecting, .waitingForModel, .stopping: "cloud"
         case .unknown: "questionmark.circle"
         }
     }
@@ -358,10 +358,11 @@ struct RootView: View {
 
     private var isAWSOperationInProgress: Bool {
         switch model.awsServerState {
-        case .starting, .waitingForSSM, .connecting, .waitingForModel, .stopping: true
+        case .starting, .retryingCapacity, .waitingForSSM, .connecting, .waitingForModel, .stopping: true
         case .unknown, .stopped, .running, .ready, .failed: false
         }
     }
+
 }
 
 private struct FolderLoadingView: View {
