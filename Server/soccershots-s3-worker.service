@@ -9,6 +9,8 @@ User=ai-service
 Group=ai-jobs
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=/etc/soccershots-s3-worker.env
+# The NVMe mount is temporary; recreate this job-scoped directory on each boot.
+ExecStartPre=/usr/bin/install -d -m 0750 ${SOCCERSHOTS_SCRATCH}
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 /opt/soccershots-batch-worker/soccershots_s3_worker.py
 Restart=on-failure
