@@ -1,0 +1,29 @@
+[Unit]
+Description=SoccerShots isolated S3 batch inference worker
+After=network-online.target flight-llm.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-service
+Group=ai-jobs
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/soccershots-s3-worker.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/soccershots-batch-worker/soccershots_s3_worker.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/mnt/ai-scratch
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

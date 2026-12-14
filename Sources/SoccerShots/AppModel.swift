@@ -18,8 +18,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var isRankingBurst = false
     @Published private(set) var isRestoringSession = false
     @Published private(set) var isLoadingFolder = false
+    @Published private(set) var isS3BatchRunning = false
+    @Published private(set) var batchSelectedPhotoPaths: Set<String> = []
+    @Published private(set) var s3BatchMessage = "Ready"
+    @Published private(set) var s3BatchCheckpoint: SoccerShotsBatchCheckpoint?
     @Published private(set) var awsServerState: AWSServerState = .unknown
     @Published private(set) var awsConfiguration: AWSServerConfiguration? = AWSServerConfiguration.load()
+    @Published private(set) var s3BatchConfiguration: SoccerShotsS3Configuration? = SoccerShotsS3Configuration.load()
     @Published var selectedPhotoID: UUID?
     @Published var galleryFilter: GalleryFilter = .all { didSet { persistSession() } }
     @Published var gallerySort: GallerySort = .scoreDescending { didSet { persistSession() } }
@@ -50,12 +55,14 @@ final class AppModel: ObservableObject {
     private let geminiBatchStore = GeminiBatchStore()
     private let geminiCatalog = GeminiModelCatalogClient()
     private let scoreBackupStore = ScoreBackupStore()
+    private let s3BatchCheckpointStore = SoccerShotsBatchCheckpointStore()
     private var scoringTask: Task<Void, Never>?
     private var benchmarkTask: Task<Void, Never>?
     private var folderLoadingTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var geminiBatchTask: Task<Void, Never>?
     private var burstRankingTask: Task<Void, Never>?
+    private var s3BatchTask: Task<Void, Never>?
     private var burstRankingService: LocalEvidenceService?
     private var burstRankingServiceModelID: String?
     private var folderLoadID: UUID?
@@ -90,6 +97,7 @@ final class AppModel: ObservableObject {
         awsServer.onStateChange = { [weak self] state in self?.awsServerState = state }
         isGeminiConfigured = keychain.geminiAPIKey()?.isEmpty == false
         activeGeminiBatchJobs = geminiBatchStore.load()
+        s3BatchCheckpoint = s3BatchCheckpointStore.load()
         refreshModelDiskUsage()
         presentedNotice = defaults.string(forKey: ScoreBackupStore.startupNoticeKey)
         presentedError = defaults.string(forKey: ScoreBackupStore.startupErrorKey)
@@ -158,6 +166,296 @@ final class AppModel: ObservableObject {
         completedScores.filter(\.isSelectedForExport)
     }
 
+    var selectedForS3Batch: [DiscoveredPhoto] {
+        guard !batchSelectedPhotoPaths.isEmpty else { return discoveredPhotos }
+        return discoveredPhotos.filter { batchSelectedPhotoPaths.contains($0.url.path) }
+    }
+
+    func choosePhotosForS3Batch() {
+        guard let selectedFolder, !isS3BatchRunning else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Choose SoccerShots photos for AWS batch scoring"
+        panel.message = "Select multiple photos from the open folder. The current folder is the default selection."
+        panel.prompt = "Use Selected Photos"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = selectedFolder
+        guard panel.runModal() == .OK else { return }
+        let available = Set(discoveredPhotos.map { $0.url.path })
+        let paths = Set(panel.urls.map(\.path).filter { available.contains($0) })
+        guard !paths.isEmpty else {
+            presentedError = "Choose at least one supported photo from the currently open folder."
+            return
+        }
+        batchSelectedPhotoPaths = paths
+    }
+
+    func clearS3BatchPhotoSelection() { batchSelectedPhotoPaths = [] }
+
+    func startS3BatchScoring(modelContext: ModelContext) {
+        guard !isS3BatchRunning, !isScoring, !isBenchmarking, !isLoadingFolder,
+              !isExporting, !isRankingBurst, let folder = selectedFolder else { return }
+        guard let configuration = awsConfiguration, let storage = s3BatchConfiguration else {
+            presentedError = "Configure the AWS connection and private S3 batch storage in Settings first."
+            return
+        }
+        let photos = selectedForS3Batch
+        guard !photos.isEmpty else { presentedError = "Choose at least one photo to score."; return }
+
+        let paths = photos.map { $0.url.path }
+        let checkpoint: SoccerShotsBatchCheckpoint
+        if let saved = s3BatchCheckpoint {
+            guard saved.folderPath == folder.path, saved.photoPaths == paths else {
+                presentedError = "A different AWS batch is still saved. Reopen its folder and resume it before starting another batch; its remote results are being retained."
+                return
+            }
+            checkpoint = saved
+        } else {
+            checkpoint = SoccerShotsBatchCheckpoint(
+                jobID: UUID().uuidString.lowercased(), photoPaths: paths,
+                folderPath: folder.path, createdAt: Date(), manifestData: nil
+            )
+        }
+        do { try s3BatchCheckpointStore.save(checkpoint) }
+        catch { presentedError = "Could not save the resumable batch checkpoint: \(error.localizedDescription)"; return }
+        s3BatchCheckpoint = checkpoint
+        runS3Batch(checkpoint, configuration: configuration, storage: storage, modelContext: modelContext)
+    }
+
+    func resumeS3Batch(modelContext: ModelContext) {
+        guard let checkpoint = s3BatchCheckpoint,
+              let folder = selectedFolder, folder.path == checkpoint.folderPath,
+              let configuration = awsConfiguration, let storage = s3BatchConfiguration else {
+            presentedError = "Reopen the original photo folder and configure AWS and private S3 storage before resuming this batch."
+            return
+        }
+        let byPath = Dictionary(uniqueKeysWithValues: discoveredPhotos.map { ($0.url.path, $0) })
+        let photos = checkpoint.photoPaths.compactMap { byPath[$0] }
+        guard photos.count == checkpoint.photoPaths.count else {
+            presentedError = "Some photos from this saved batch are no longer available in the open folder."
+            return
+        }
+        runS3Batch(checkpoint, configuration: configuration, storage: storage, modelContext: modelContext)
+    }
+
+    func pauseS3BatchMonitoring() {
+        s3BatchTask?.cancel()
+        s3BatchTask = nil
+        isS3BatchRunning = false
+        s3BatchMessage = "Paused · batch checkpoint saved"
+    }
+
+    private func runS3Batch(
+        _ initialCheckpoint: SoccerShotsBatchCheckpoint,
+        configuration: AWSServerConfiguration,
+        storage: SoccerShotsS3Configuration,
+        modelContext: ModelContext
+    ) {
+        guard !isS3BatchRunning else { return }
+        isS3BatchRunning = true
+        s3BatchTask = Task { [weak self] in
+            guard let self else { return }
+            defer { isS3BatchRunning = false; s3BatchTask = nil }
+            let client = SoccerShotsS3BatchClient(profile: configuration.profile, region: configuration.region, storage: storage)
+            var checkpoint = initialCheckpoint
+            do {
+                let remoteStatus = try await client.fetchStatus(jobID: checkpoint.jobID)
+                if checkpoint.isAcknowledgedByServer || remoteStatus?.state == "acknowledged" {
+                    try await client.deleteAcknowledgedJobObjects(jobID: checkpoint.jobID)
+                    s3BatchCheckpointStore.clear()
+                    s3BatchCheckpoint = nil
+                    s3BatchMessage = "Finished · local scores were already saved; temporary S3 data cleaned up"
+                    return
+                }
+                let photoMap = Dictionary(uniqueKeysWithValues: discoveredPhotos.map { ($0.url.path, $0) })
+                let photos = checkpoint.photoPaths.compactMap { photoMap[$0] }
+                guard photos.count == checkpoint.photoPaths.count else {
+                    throw SoccerShotsBatchClientError.incomplete("some selected photos are no longer available")
+                }
+                if checkpoint.manifestData == nil {
+                    let preparer = ImagePreparer()
+                    let manifest = try await client.submit(
+                        jobID: checkpoint.jobID,
+                        photos: photos,
+                        prepare: { photo in try await preparer.prepare(photo.url).jpegData },
+                        progress: { update in
+                            Task { @MainActor in
+                                self.s3BatchMessage = "Uploading \(update.finished) of \(update.total) objects · \(update.filename)"
+                            }
+                        }
+                    )
+                    let encoder = JSONEncoder()
+                    encoder.dateEncodingStrategy = .iso8601
+                    checkpoint = SoccerShotsBatchCheckpoint(
+                        jobID: checkpoint.jobID, photoPaths: checkpoint.photoPaths,
+                        folderPath: checkpoint.folderPath, createdAt: checkpoint.createdAt,
+                        manifestData: try encoder.encode(manifest)
+                    )
+                    try s3BatchCheckpointStore.save(checkpoint)
+                    s3BatchCheckpoint = checkpoint
+                }
+                try Task.checkCancellation()
+                s3BatchMessage = "Full batch uploaded · starting AWS processing host…"
+                awsServer.startForBatch()
+                let startDeadline = Date().addingTimeInterval(1_000)
+                while Date() < startDeadline {
+                    try Task.checkCancellation()
+                    if case .running = awsServerState { break }
+                    if case .failed(let reason) = awsServerState { throw SoccerShotsError.message(reason) }
+                    try await Task.sleep(for: .seconds(2))
+                }
+                if case .running = awsServerState {} else {
+                    throw SoccerShotsError.message("AWS host did not reach Running state.")
+                }
+
+                let deadline = Date().addingTimeInterval(24 * 60 * 60)
+                let workerDeadline = Date().addingTimeInterval(30 * 60)
+                var latestStatus: SoccerShotsBatchStatus?
+                while Date() < deadline {
+                    try Task.checkCancellation()
+                    latestStatus = try await client.fetchStatus(jobID: checkpoint.jobID)
+                    if let status = latestStatus {
+                        s3BatchMessage = "\(status.state) · \(status.completed) of \(status.total) · \(status.message ?? "")"
+                        if status.state == "failed" { break }
+                        if status.state == "result_ready" { break }
+                    } else if Date() >= workerDeadline {
+                        throw SoccerShotsError.message("The AWS host is running, but the SoccerShots worker has not reported this job in 30 minutes. The batch checkpoint is saved; verify the worker service and resume after it is healthy.")
+                    }
+                    try await Task.sleep(for: .seconds(12))
+                }
+                try Task.checkCancellation()
+                guard let (resultManifest, itemResults) = try await client.fetchResults(jobID: checkpoint.jobID) else {
+                    throw SoccerShotsError.message(latestStatus?.message ?? "AWS worker has not published results yet. Your batch is saved; use Resume AWS Batch to continue.")
+                }
+                let localResultErrors = try await applyS3BatchResults(
+                    resultManifest, itemResults: itemResults, checkpoint: checkpoint,
+                    photos: photos, modelContext: modelContext
+                )
+                // Only acknowledge/clean up after SwiftData save and its safety backup succeed.
+                try await client.requestAcknowledgment(jobID: checkpoint.jobID)
+                checkpoint = SoccerShotsBatchCheckpoint(
+                    jobID: checkpoint.jobID, photoPaths: checkpoint.photoPaths,
+                    folderPath: checkpoint.folderPath, createdAt: checkpoint.createdAt,
+                    manifestData: checkpoint.manifestData, isAcknowledgedByServer: true
+                )
+                try s3BatchCheckpointStore.save(checkpoint)
+                s3BatchCheckpoint = checkpoint
+                try await client.deleteAcknowledgedJobObjects(jobID: checkpoint.jobID)
+                s3BatchCheckpointStore.clear()
+                s3BatchCheckpoint = nil
+                s3BatchMessage = "Finished · \(itemResults.count) results saved locally"
+                let allResultErrors = resultManifest.errors + localResultErrors
+                presentedNotice = allResultErrors.isEmpty
+                    ? "AWS batch scoring finished. \(itemResults.count) photos were scored and saved locally."
+                    : "AWS batch scoring saved \(itemResults.count - localResultErrors.count) photos. \(allResultErrors.count) item(s) failed:\n\n\(allResultErrors.prefix(4).joined(separator: "\n"))"
+            } catch is CancellationError {
+                s3BatchMessage = "Paused · batch checkpoint saved"
+            } catch {
+                s3BatchMessage = "Needs attention · batch checkpoint saved"
+                presentedError = "The AWS batch did not finish. The job \(checkpoint.jobID) is saved and can be resumed.\n\n\(error.localizedDescription)"
+            }
+        }
+    }
+
+
+    private func applyS3BatchResults(
+        _ manifest: SoccerShotsBatchResultManifest,
+        itemResults: [String: SoccerShotsBatchItemResult],
+        checkpoint: SoccerShotsBatchCheckpoint,
+        photos: [DiscoveredPhoto],
+        modelContext: ModelContext
+    ) async throws -> [String] {
+        guard let manifestData = checkpoint.manifestData else {
+            throw SoccerShotsBatchClientError.incomplete("the saved submission manifest is missing")
+        }
+        let manifestDecoder = JSONDecoder()
+        manifestDecoder.dateDecodingStrategy = .iso8601
+        let uploadManifest = try manifestDecoder.decode(SoccerShotsBatchManifest.self, from: manifestData)
+        guard uploadManifest.jobID == checkpoint.jobID,
+              uploadManifest.application == "soccershots",
+              uploadManifest.schemaVersion == SoccerShotsBatchManifest.currentSchema else {
+            throw SoccerShotsBatchClientError.incomplete("saved upload manifest identity did not validate")
+        }
+        let submittedItems = Dictionary(uniqueKeysWithValues: uploadManifest.items.map { ($0.itemID, $0) })
+        let returnedIDs = manifest.items.map(\.itemID)
+        guard Set(returnedIDs).count == returnedIDs.count,
+              returnedIDs.allSatisfy({ submittedItems[$0] != nil }),
+              manifest.state != "result_ready" || Set(returnedIDs) == Set(submittedItems.keys) else {
+            throw SoccerShotsBatchClientError.incomplete("result manifest did not contain the complete, unique submitted photo set")
+        }
+        var mapping: [String: DiscoveredPhoto] = [:]
+        for item in manifest.items {
+            guard let index = Int(item.itemID.prefix(5)), index > 0, index <= photos.count,
+                  photos[index - 1].url.lastPathComponent == item.filename,
+                  let submitted = submittedItems[item.itemID],
+                  submitted.filename == item.filename,
+                  submitted.imageSHA256 == item.sourceSHA256 else {
+                throw SoccerShotsBatchClientError.incomplete("local photo mapping failed for \(item.filename)")
+            }
+            mapping[item.itemID] = photos[index - 1]
+        }
+        let existing = try modelContext.fetch(FetchDescriptor<ScoreRecord>())
+        let cachedByPath = Dictionary(uniqueKeysWithValues: existing.map { ($0.filepath, $0) })
+        var savedCount = 0
+        let preparer = ImagePreparer()
+        var itemErrors: [String] = []
+        for item in manifest.items {
+            guard let result = itemResults[item.itemID], let photo = mapping[item.itemID] else { continue }
+            if let cached = cachedByPath[photo.url.path],
+               cached.cacheMatches(photo, scoringVersion: EvidencePrompt.version, scoringEngine: currentScoringEngine),
+               cached.score != nil {
+                savedCount += 1
+                continue
+            }
+            let evidence: PhotoEvidence
+            do {
+                evidence = try EvidenceParser().parse(result.rawCompletion)
+            } catch {
+                itemErrors.append("\(item.filename): \(error.localizedDescription)")
+                continue
+            }
+            // Mirror the single-image path: pixel sharpness is measured locally
+            // from the same prepared frame, after the model identifies subject position.
+            let prepared = try await preparer.prepare(photo.url)
+            guard SoccerShotsS3BatchClient.sha256(data: prepared.jpegData) == submittedItems[item.itemID]?.imageSHA256,
+                  try SoccerShotsS3BatchClient.sha256(file: photo.url) == submittedItems[item.itemID]?.originalSHA256 else {
+                throw SoccerShotsBatchClientError.incomplete("local source changed after upload: \(photo.url.lastPathComponent)")
+            }
+            let sharpness = PixelSharpnessAnalyzer().score(
+                prepared.cgImage, horizontalPosition: evidence.subjectHorizontalPosition
+            )
+            let score = EvidenceRuleEngine().score(evidence, pixelSharpness: sharpness)
+            let benchmark = EvidenceBenchmarkResult(
+                modelID: AWSEvidenceClient.modelID, scoredAt: Date(),
+                durationSeconds: result.inferenceSeconds, evidence: evidence,
+                score: score, pixelSharpness: sharpness
+            )
+            let scored = ScoredPhoto(
+                id: UUID(), fileURL: photo.url, filename: photo.url.lastPathComponent,
+                fileSize: photo.fileSize, modificationDate: photo.modificationDate,
+                sessionFolder: URL(fileURLWithPath: checkpoint.folderPath), scoredAt: Date(),
+                scoringVersion: EvidencePrompt.version, scoringEngine: currentScoringEngine,
+                score: score, primaryEvidence: evidence, deepReview: nil,
+                evidenceBenchmarkResults: [benchmark], isPostProcessed: false,
+                isManuallyRejected: false, isSelectedForExport: false
+            )
+            if let stale = cachedByPath[photo.url.path] { modelContext.delete(stale) }
+            modelContext.insert(try ScoreRecord(photo: scored))
+            completedScores.removeAll { $0.fileURL.path == photo.url.path }
+            completedScores.append(scored)
+            if selectedPhotoID == nil { selectedPhotoID = scored.id }
+            try modelContext.save()
+            savedCount += 1
+            scoringProcessedCount = savedCount
+            scoringTotalCount = manifest.items.count
+            s3BatchMessage = "Saving local results · \(savedCount) of \(manifest.items.count)"
+        }
+        try saveScoreChanges(in: modelContext)
+        persistSession()
+        return itemErrors
+    }
+
     var selectedForBenchmark: [ScoredPhoto] {
         visiblePhotos.filter(\.isSelectedForExport)
     }
@@ -203,6 +501,7 @@ final class AppModel: ObservableObject {
 
     func closeSession() {
         scoringTask?.cancel()
+        s3BatchTask?.cancel()
         benchmarkTask?.cancel()
         exportTask?.cancel()
         geminiBatchTask?.cancel()
@@ -222,6 +521,7 @@ final class AppModel: ObservableObject {
         isBenchmarking = false
         isExporting = false
         isGeminiBatchRunning = false
+        isS3BatchRunning = false
         exportProgress = .idle
         burstRecommendation = nil
         isRankingBurst = false
@@ -476,6 +776,17 @@ final class AppModel: ObservableObject {
         awsConfiguration = AWSServerConfiguration.load()
         awsServerState = .unknown
         if awsConfiguration != nil { awsServer.refreshStatus() }
+    }
+
+    func saveS3BatchConfiguration(bucket: String, inputPrefix: String, resultPrefix: String) {
+        guard let configuration = SoccerShotsS3Configuration(
+            bucket: bucket, inputPrefix: inputPrefix, resultPrefix: resultPrefix
+        ) else {
+            presentedError = "Enter a valid S3 bucket name and distinct, relative input and result prefixes."
+            return
+        }
+        configuration.save()
+        s3BatchConfiguration = SoccerShotsS3Configuration.load()
     }
 
     func cancelScoring() { scoringTask?.cancel() }
@@ -1208,6 +1519,12 @@ final class AppModel: ObservableObject {
         let cachedByPath = Dictionary(uniqueKeysWithValues: records.map { ($0.filepath, $0) })
         selectedFolder = url
         discoveredPhotos = photos
+        if let checkpoint = s3BatchCheckpoint, checkpoint.folderPath == url.path,
+           checkpoint.photoPaths.allSatisfy({ path in photos.contains(where: { $0.url.path == path }) }) {
+            batchSelectedPhotoPaths = Set(checkpoint.photoPaths)
+        } else {
+            batchSelectedPhotoPaths = []
+        }
         var staleCount = 0
         completedScores = photos.compactMap { photo in
             guard let record = cachedByPath[photo.url.path] else {

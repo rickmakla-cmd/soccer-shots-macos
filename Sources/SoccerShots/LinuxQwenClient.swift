@@ -27,6 +27,7 @@ struct LinuxQwenClient: Sendable {
         let body: [String: Any] = [
             "model": "qwen3.5-35b-a3b-video",
             "temperature": 0,
+            "reasoning_effort": "none",
             "max_tokens": 900,
             "messages": [[
                 "role": "user",

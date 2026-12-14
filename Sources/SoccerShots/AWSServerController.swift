@@ -91,6 +91,42 @@ final class AWSServerController {
         }
     }
 
+    /// Starts the SoccerShots batch worker's EC2 host without opening an SSM
+    /// model tunnel. Batch inference remains entirely server-side.
+    func startForBatch() {
+        guard operation == nil else { return }
+        guard let configuration = AWSServerConfiguration.load() else {
+            setState(.failed("Enter the AWS instance ID, region, and CLI profile in Settings first."))
+            return
+        }
+        closeTunnel()
+        setState(.starting)
+        operation = Task {
+            defer { operation = nil }
+            do {
+                try Self.verifyAWSCLI()
+                var current = try await instanceState(configuration)
+                if current == "stopped" || current == "stopping" {
+                    if current == "stopping" {
+                        try await waitForInstanceState("stopped", configuration: configuration, timeout: 600)
+                    }
+                    setState(.starting)
+                    _ = try await Self.runAWS([
+                        "ec2", "start-instances", "--profile", configuration.profile, "--region", configuration.region,
+                        "--instance-ids", configuration.instanceID, "--output", "json"
+                    ])
+                }
+                try await waitForInstanceState("running", configuration: configuration, timeout: 900)
+                current = try await instanceState(configuration)
+                setState(current == "running" ? .running : .unknown)
+            } catch is CancellationError {
+                setState(.unknown)
+            } catch {
+                setState(.failed(error.localizedDescription))
+            }
+        }
+    }
+
     func stop() {
         guard operation == nil else { return }
         guard let configuration = AWSServerConfiguration.load() else { return }
@@ -251,11 +287,15 @@ final class AWSServerController {
     }
 
     private static func verifyLocalAWSComponents() throws {
-        guard FileManager.default.isExecutableFile(atPath: awsExecutable) else {
-            throw SoccerShotsError.message("AWS CLI was not found at /opt/homebrew/bin/aws. Install AWS CLI v2 before connecting.")
-        }
+        try verifyAWSCLI()
         guard FileManager.default.isExecutableFile(atPath: sessionManagerPlugin) else {
             throw SoccerShotsError.message("AWS Session Manager plugin was not found at /opt/homebrew/bin/session-manager-plugin. Install it before connecting.")
+        }
+    }
+
+    private static func verifyAWSCLI() throws {
+        guard FileManager.default.isExecutableFile(atPath: awsExecutable) else {
+            throw SoccerShotsError.message("AWS CLI was not found at /opt/homebrew/bin/aws. Install AWS CLI v2 before connecting.")
         }
     }
 

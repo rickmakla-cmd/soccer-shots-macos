@@ -19,7 +19,7 @@ struct RootView: View {
                     Button("Choose Photo Folder…", systemImage: "folder") {
                         model.chooseFolder(modelContext: modelContext)
                     }
-                    .disabled(model.isLoadingFolder || model.isBenchmarking || model.isExporting || model.isRankingBurst)
+                    .disabled(model.isLoadingFolder || model.isBenchmarking || model.isExporting || model.isRankingBurst || model.isS3BatchRunning)
                     if let folder = model.selectedFolder {
                         LabeledContent("Folder", value: folder.lastPathComponent)
                         LabeledContent("Photos", value: "\(model.discoveredPhotos.count)")
@@ -28,14 +28,14 @@ struct RootView: View {
                         }
                         .disabled(model.photoBursts.isEmpty)
                         Button("Close Session", systemImage: "xmark.circle") { model.closeSession() }
-                            .disabled(model.isBenchmarking || model.isExporting || model.isRankingBurst)
+                            .disabled(model.isBenchmarking || model.isExporting || model.isRankingBurst || model.isS3BatchRunning)
                         if !model.completedScores.isEmpty {
                             Button("Reset Scoring Results…", systemImage: "arrow.counterclockwise", role: .destructive) {
                                 isConfirmingScoreReset = true
                             }
                             .disabled(
                                 model.isScoring || model.isBenchmarking || model.isDeepReviewing ||
-                                model.isGeminiBatchRunning || model.isExporting || model.isRankingBurst
+                                model.isGeminiBatchRunning || model.isExporting || model.isRankingBurst || model.isS3BatchRunning
                             )
                         }
                     }
@@ -50,8 +50,8 @@ struct RootView: View {
                     }
                 }
                 Section("AWS Scoring Server") {
-                    if model.awsConfiguration == nil {
-                        Text("Set the EC2 instance ID, region, and local AWS CLI profile in Settings.")
+                    if model.awsConfiguration == nil || model.s3BatchConfiguration == nil {
+                        Text("Set the server connection and private batch storage values in Settings.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Button("Configure AWS…", systemImage: "gearshape") { model.isShowingSettings = true }
@@ -67,7 +67,7 @@ struct RootView: View {
                         Button("Shut Down AWS Server…", systemImage: "stop.circle") {
                             isConfirmingAWSServerShutdown = true
                         }
-                        .disabled(model.isScoring || model.isBenchmarking || model.isGeminiBatchRunning)
+                        .disabled(model.isScoring || model.isBenchmarking || model.isGeminiBatchRunning || model.isS3BatchRunning || model.s3BatchCheckpoint != nil)
                     } else {
                         Button(model.awsServerState == .stopped ? "Start AWS Server" : "Connect / Start AWS Server", systemImage: "power") {
                             model.startAWSServer()
@@ -81,16 +81,46 @@ struct RootView: View {
                     Text("Shutting down stops the entire AWS instance, including any AI Video Director service on it. Use it only when that server is idle.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text("The host may auto-stop after 30 minutes without a registered server job. SoccerShots saves each photo locally, so restart the server and run scoring again to resume.")
+                    Text("Batch scoring uploads one complete selection as a manifest-last job to private S3 and keeps results until this Mac confirms local save. The worker registers active jobs with the host watchdog.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 if !model.discoveredPhotos.isEmpty {
                     Section("Run") {
-                        Button("Score \(model.discoveredPhotos.count) Originals", systemImage: "sparkles") {
-                            model.startScoring(modelContext: modelContext)
+                        Button("Choose Photos… (\(model.selectedForS3Batch.count) selected)", systemImage: "checklist") {
+                            model.choosePhotosForS3Batch()
                         }
-                        .disabled(model.isScoring || model.isBenchmarking || model.isLoadingFolder || model.isRankingBurst || model.awsServerState != .ready)
+                        .disabled(model.isS3BatchRunning || model.isLoadingFolder || model.isScoring)
+                        if !model.batchSelectedPhotoPaths.isEmpty {
+                            Button("Use All \(model.discoveredPhotos.count) Photos", systemImage: "checkmark.circle") {
+                                model.clearS3BatchPhotoSelection()
+                            }
+                            .disabled(model.isS3BatchRunning)
+                        }
+                        Button("Score \(model.selectedForS3Batch.count) Photos as AWS Batch", systemImage: "cloud.arrow.up") {
+                            model.startS3BatchScoring(modelContext: modelContext)
+                        }
+                        .disabled(model.isS3BatchRunning || model.isScoring || model.isBenchmarking || model.isLoadingFolder || model.isRankingBurst || model.awsConfiguration == nil || model.s3BatchConfiguration == nil)
+                        if let checkpoint = model.s3BatchCheckpoint {
+                            Text("Saved AWS batch · \(checkpoint.photoPaths.count) photos · \(String(checkpoint.jobID.prefix(8)))")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Resume AWS Batch", systemImage: "arrow.clockwise") {
+                                model.resumeS3Batch(modelContext: modelContext)
+                            }
+                            .disabled(model.isS3BatchRunning || model.isLoadingFolder || model.selectedFolder?.path != checkpoint.folderPath)
+                        }
+                        if model.isS3BatchRunning {
+                            Text(model.s3BatchMessage).font(.caption).foregroundStyle(.secondary)
+                            Button("Pause Result Monitoring", systemImage: "pause", role: .cancel) {
+                                model.pauseS3BatchMonitoring()
+                            }
+                        }
+                        if model.awsServerState == .ready {
+                            Button("Score Individually via SSM", systemImage: "sparkles") {
+                                model.startScoring(modelContext: modelContext)
+                            }
+                            .disabled(model.isScoring || model.isS3BatchRunning || model.isBenchmarking || model.isLoadingFolder || model.isRankingBurst)
+                        }
                         if model.isScoring {
                             VStack(alignment: .leading, spacing: 6) {
                                 ProgressView(
@@ -287,7 +317,7 @@ struct RootView: View {
 
     private var statusBar: some View {
         HStack {
-            if model.isScoring || model.isBenchmarking || model.isDeepReviewing || model.isGeminiBatchRunning || model.isLoadingFolder || model.isExporting || model.isRankingBurst {
+            if model.isScoring || model.isS3BatchRunning || model.isBenchmarking || model.isDeepReviewing || model.isGeminiBatchRunning || model.isLoadingFolder || model.isExporting || model.isRankingBurst {
                 ProgressView().controlSize(.small)
             }
             Text(statusMessage)
@@ -301,6 +331,7 @@ struct RootView: View {
 
     private var statusMessage: String {
         if model.isScoring { return model.progress.message }
+        if model.isS3BatchRunning { return model.s3BatchMessage }
         if model.isExporting { return model.exportProgress.message }
         if model.isBenchmarking { return model.benchmarkProgress.message }
         if model.isDeepReviewing { return "Gemini is performing an explicit Deep Review…" }

@@ -4,6 +4,8 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 .swiftpm/
+__pycache__/
+*.py[cod]
 *.zip
 *.xcarchive
 
@@ -15,3 +17,4 @@ xcuserdata/
 *.p12
 *.mobileprovision
 *.key
+/Server/soccershots-s3-worker.env

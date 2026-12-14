@@ -5,6 +5,32 @@ import Testing
 
 @Suite("Validated SoccerShots rules")
 struct ScoringTests {
+    @Test func s3BatchManifestAndCheckpointPreserveStableJobIdentity() throws {
+        let jobID = UUID().uuidString.lowercased()
+        let checkpoint = SoccerShotsBatchCheckpoint(
+            jobID: jobID,
+            photoPaths: ["/photos/one.CR3", "/photos/two.CR3"],
+            folderPath: "/photos",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            manifestData: Data("manifest".utf8)
+        )
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SoccerShotsBatchCheckpointStore(directoryURL: folder)
+        try store.save(checkpoint)
+        #expect(store.load()?.jobID == jobID)
+        #expect(store.load()?.photoPaths == checkpoint.photoPaths)
+        #expect(store.load()?.manifestData == checkpoint.manifestData)
+        store.clear()
+        #expect(store.load() == nil)
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    @Test func s3BatchHashesAreStableAndUseSHA256() {
+        #expect(SoccerShotsS3BatchClient.sha256(data: Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        #expect(SoccerShotsS3Configuration(bucket: "private-bucket", inputPrefix: "../other", resultPrefix: "results") == nil)
+        #expect(SoccerShotsS3Configuration(bucket: "private-bucket", inputPrefix: "same", resultPrefix: "same") == nil)
+    }
+
     @Test func awsConnectionSettingsAreLoadedFromLocalPreferences() throws {
         let suiteName = "SoccerShotsTests.aws-config.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -18,6 +44,14 @@ struct ScoringTests {
         )
         configuration.save(to: defaults)
         #expect(AWSServerConfiguration.load(from: defaults) == configuration)
+
+        let storage = try #require(SoccerShotsS3Configuration(
+            bucket: "private-bucket",
+            inputPrefix: "input-prefix",
+            resultPrefix: "result-prefix"
+        ))
+        storage.save(to: defaults)
+        #expect(SoccerShotsS3Configuration.load(from: defaults) == storage)
     }
 
     @Test func qwen9IsThePrimaryDefaultAndOnlyTheLegacyDefaultMigrates() {

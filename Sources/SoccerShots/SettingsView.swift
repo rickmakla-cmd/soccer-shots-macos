@@ -9,6 +9,9 @@ struct SettingsView: View {
     @State private var awsInstanceID = ""
     @State private var awsRegion = ""
     @State private var awsCLIProfile = ""
+    @State private var s3Bucket = ""
+    @State private var s3InputPrefix = ""
+    @State private var s3ResultPrefix = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,6 +35,22 @@ struct SettingsView: View {
                     }
                     .disabled(awsInstanceID.isEmpty || awsRegion.isEmpty || awsCLIProfile.isEmpty)
                     Text("These connection details stay in this Mac’s local app preferences and are not sent to Git. AWS credentials come from your local AWS CLI profile; the Qwen API token stays in Keychain.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+
+                Section("Private batch storage") {
+                    TextField("S3 bucket", text: $s3Bucket)
+                    TextField("Input prefix", text: $s3InputPrefix)
+                    TextField("Results prefix", text: $s3ResultPrefix)
+                    Button("Save private storage settings") {
+                        model.saveS3BatchConfiguration(
+                            bucket: s3Bucket,
+                            inputPrefix: s3InputPrefix,
+                            resultPrefix: s3ResultPrefix
+                        )
+                    }
+                    .disabled(s3Bucket.isEmpty || s3InputPrefix.isEmpty || s3ResultPrefix.isEmpty)
+                    Text("These values are stored only in this Mac’s app preferences and are not included in Git. Leave the bucket private and use the existing prefix-scoped AWS profile.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
 
@@ -97,6 +116,9 @@ struct SettingsView: View {
             awsInstanceID = model.awsConfiguration?.instanceID ?? ""
             awsRegion = model.awsConfiguration?.region ?? ""
             awsCLIProfile = model.awsConfiguration?.profile ?? ""
+            s3Bucket = model.s3BatchConfiguration?.bucket ?? ""
+            s3InputPrefix = model.s3BatchConfiguration?.inputPrefix ?? ""
+            s3ResultPrefix = model.s3BatchConfiguration?.resultPrefix ?? ""
             model.refreshModelDiskUsage()
             if model.isGeminiConfigured { model.refreshGeminiModels() }
         }
