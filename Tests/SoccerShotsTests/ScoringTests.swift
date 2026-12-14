@@ -84,9 +84,9 @@ struct ScoringTests {
         {"auto_reject":false,"sharpness_score":8,"face_eyes_score":8,"peak_action_score":9,"ball_in_frame_score":null,"exposure_score":7,"composition_score":6,"convergence_score":8,"lightroom_suggestions":[],"develop_settings":{},"keep_recommendation":true,"reject_reason":null,"jersey_number":"7","jersey_color":"blue","action_type":"celebration"}
         """
         let score = try ScoringParser().parse(json)
-        #expect(score.composite == 7.9)
+        #expect(score.composite == 8.0)
         #expect(score.ballInFrame == nil)
-        #expect(!score.keepRecommendation)
+        #expect(score.keepRecommendation)
     }
 
     @Test func sharpnessAtTwoAlwaysAutoRejects() throws {
@@ -279,7 +279,7 @@ struct ScoringTests {
 
         let result = try GeminiBatchClient.parseFileResults(response, job: job)
         #expect(result.state == .succeeded)
-        #expect(result.scoresByPath["/game/SCORED.CR3"]?.composite == 8.2)
+        #expect(result.scoresByPath["/game/SCORED.CR3"]?.composite == 8.3)
         #expect(result.scoresByPath["/game/FAILED.CR3"] == nil)
         #expect(result.failedPaths == ["/game/FAILED.CR3"])
     }
@@ -312,7 +312,7 @@ struct ScoringTests {
 
         let result = try GeminiBatchClient.parseStatus(response, job: job)
         #expect(result.state == .succeeded)
-        #expect(result.scoresByPath["/game/IMG_1.CR3"]?.composite == 8.2)
+        #expect(result.scoresByPath["/game/IMG_1.CR3"]?.composite == 8.3)
         #expect(result.failedPaths.isEmpty)
     }
 
@@ -371,6 +371,30 @@ struct ScoringTests {
         #expect(score.peakAction == 5)
         #expect(score.convergence == 4)
         #expect(!score.keepRecommendation)
+    }
+
+    @Test func adjustableExposureDoesNotChangeCompositeOrKeeperDecision() {
+        func evidence(exposure: ExposureQuality) -> PhotoEvidence {
+            PhotoEvidence(
+                primarySubject: "player carrying the ball",
+                faceVisibility: .profile, faceSharpness: .usable,
+                subjectSharpness: .sharp, subjectScale: .medium, subjectOrientation: .sideOn,
+                actionMoment: .strong, actionCue: .athleticMotion,
+                ballRelevance: .relevant, emotion: .visible,
+                foregroundObstruction: .none, backgroundClutter: .minor,
+                emptySpace: .minor, framingQuality: .balanced, subjectIsolation: .adequate,
+                exposureQuality: exposure, confidence: 0.9, observations: []
+            )
+        }
+
+        let rules = EvidenceRuleEngine()
+        let correctlyExposed = rules.score(evidence(exposure: .good), pixelSharpness: 8)
+        let recoverablyUnderexposed = rules.score(evidence(exposure: .recoverable), pixelSharpness: 8)
+
+        #expect(correctlyExposed.exposure == 9)
+        #expect(recoverablyUnderexposed.exposure == 7)
+        #expect(correctlyExposed.composite == recoverablyUnderexposed.composite)
+        #expect(correctlyExposed.keepRecommendation == recoverablyUnderexposed.keepRecommendation)
     }
 
     @Test func evidenceRulesUseSubjectSharpnessAndLooseFraming() throws {

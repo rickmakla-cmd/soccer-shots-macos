@@ -190,7 +190,7 @@ struct PhotoScore: Codable, Equatable, Sendable {
         var weight = 0.0
         let weightedValues: [(Double?, Double)] = [
             (sharpness, 1.0), (faceEyes, 1.5), (peakAction, 1.5),
-            (ballInFrame, 1.0), (exposure, 0.75), (composition, 0.75),
+            (ballInFrame, 1.0), (composition, 0.75),
             (convergence, 2.0)
         ]
         for (value, itemWeight) in weightedValues {

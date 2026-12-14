@@ -165,7 +165,7 @@ struct EvidenceBenchmarkResult: Codable, Equatable, Sendable {
 }
 
 enum EvidencePrompt {
-    static let version = "evidence-v3"
+    static let version = "evidence-v4"
     static let text = #"""
     Inspect this youth soccer photograph as evidence. Do not assign quality scores.
     The image is the complete frame. Judge framing, empty space, clutter, subject isolation, and the primary subject from that frame.
@@ -202,6 +202,10 @@ enum EvidencePrompt {
       poor = the primary story is unclear, badly placed, or needs a major crop
     subject_isolation: strong | adequate | weak | absent
     exposure_quality: good | recoverable | poor | indeterminate
+    Exposure is diagnostic only. It can guide Lightroom suggestions, but must not lower
+    the composite or keeper decision because exposure and brightness are adjustable.
+    Do not treat recoverable brightness, highlights, shadows, or white-balance issues as
+    lost photographic quality. Record only whether visible detail is unrecoverably lost.
     confidence: number from 0.0 to 1.0
 
     Also recommend only the Lightroom Classic corrections visibly needed. Use 1-5 concise suggestions.
